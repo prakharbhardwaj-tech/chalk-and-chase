@@ -1,9 +1,9 @@
-const CACHE_NAME = 'chalk-and-chase-v1';
+const CACHE_NAME = 'chalk-and-chase-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', './manifest.webmanifest']).catch(() => {})),
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./manifest.webmanifest']).catch(() => {})),
   );
 });
 
@@ -21,12 +21,14 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first so fresh GitHub Pages updates arrive immediately, fallback to cache offline
+  // Network-first so bug fixes arrive immediately on phones without stale cache traps
   event.respondWith(
     fetch(event.request)
       .then((res) => {
-        const clone = res.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+        if (res.ok && !url.pathname.endsWith('.js') && !url.pathname.endsWith('.css')) {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+        }
         return res;
       })
       .catch(() => caches.match(event.request).then((cached) => cached || caches.match('./'))),

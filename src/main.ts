@@ -201,9 +201,14 @@ app.innerHTML = `
           </div>
           <div class="lobby-row hidden" id="room-code-row">
             <span class="code-badge" id="lobby-room-code">------</span>
-            <button class="btn-secondary" id="btn-copy-invite" style="font-size:0.8rem;padding:0.46rem 0.9rem">Copy Invite Link</button>
+            <button class="btn-secondary" id="btn-copy-invite" style="font-size:0.78rem;padding:0.44rem 0.85rem">Copy Link</button>
+            <button class="btn-secondary" id="btn-share-invite" style="font-size:0.78rem;padding:0.44rem 0.85rem">Share</button>
           </div>
           <div class="status-line" id="lobby-net-status">Create a room or enter your friend's code.</div>
+          <div class="lobby-row hidden" id="turn-config-row" style="margin-top:0.25rem">
+            <input class="text-input" id="input-turn-url" placeholder="Free Metered TURN API URL (for 4G/5G NAT)" style="font-size:0.78rem;padding:0.42rem 0.62rem" />
+            <button class="btn-secondary" id="btn-save-turn" style="font-size:0.76rem;padding:0.42rem 0.8rem">Save Relay</button>
+          </div>
         </div>
 
         <div class="lobby-section">
@@ -701,9 +706,18 @@ function refreshLobbyUi(): void {
     btn.innerHTML = `${act.toUpperCase()}<br><small>${isHostKey ? 'Host' : 'Guest'}</small>`;
   });
 
+  const turnRow = document.getElementById('turn-config-row');
+  if (turnRow) turnRow.classList.toggle('hidden', !net.natBlocked);
+
   if (net.partnerConnected) {
     els.btnStartMatch.disabled = !net.isHost;
-    els.btnStartMatch.textContent = net.isHost ? 'START MATCH' : 'Waiting for Host to Start...';
+    els.btnStartMatch.textContent = net.isHost ? 'START MATCH' : 'Connected! Waiting for Host...';
+  } else if (net.status === 'connecting') {
+    els.btnStartMatch.disabled = true;
+    els.btnStartMatch.textContent = 'Connecting...';
+  } else if (net.status === 'error') {
+    els.btnStartMatch.disabled = true;
+    els.btnStartMatch.textContent = 'Connection Issue — See Status Above';
   } else {
     els.btnStartMatch.disabled = true;
     els.btnStartMatch.textContent = 'Waiting for Partner...';
@@ -791,22 +805,53 @@ document.getElementById('btn-open-partners')!.addEventListener('click', () => {
 document.getElementById('btn-close-partners')!.addEventListener('click', () => {
   els.screenPartners.classList.add('hidden');
 });
-document.getElementById('btn-host-room')!.addEventListener('click', () => {
-  const code = net.hostRoom();
-  els.lobbyRoomCode.textContent = code;
+document.getElementById('btn-host-room')!.addEventListener('click', async () => {
   els.roomCodeRow.classList.remove('hidden');
+  els.lobbyRoomCode.textContent = '......';
+  const code = await net.hostRoom();
+  els.lobbyRoomCode.textContent = code;
 });
 document.getElementById('btn-join-room')!.addEventListener('click', () => {
-  net.joinRoom(els.inputJoinCode.value);
+  void net.joinRoom(els.inputJoinCode.value);
 });
 document.getElementById('btn-copy-invite')!.addEventListener('click', async () => {
   const url = `${window.location.origin}${window.location.pathname}?room=${net.roomCode}`;
   try {
     await navigator.clipboard.writeText(url);
-    els.lobbyNetStatus.textContent = `Invite link copied! Room: ${net.roomCode}`;
+    els.lobbyNetStatus.textContent = `Invite link copied! Share room ${net.roomCode} & keep this tab open.`;
+  } catch {
+    els.lobbyNetStatus.textContent = `Share room code: ${net.roomCode} (or copy URL bar).`;
+  }
+});
+document.getElementById('btn-share-invite')!.addEventListener('click', async () => {
+  const url = `${window.location.origin}${window.location.pathname}?room=${net.roomCode}`;
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: 'Chalk & Chase — Join My Room!',
+        text: `Aaja Chalk & Chase khelte hain! Room Code: ${net.roomCode}`,
+        url,
+      });
+      return;
+    } catch {
+      // user cancelled or unsupported fallback
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    els.lobbyNetStatus.textContent = `Link copied! Paste in WhatsApp. Keep this tab open!`;
   } catch {
     els.lobbyNetStatus.textContent = `Share room code: ${net.roomCode}`;
   }
+});
+document.getElementById('btn-save-turn')!.addEventListener('click', async () => {
+  const input = document.getElementById('input-turn-url') as HTMLInputElement;
+  els.lobbyNetStatus.textContent = 'Testing TURN relay URL...';
+  const ok = await net.setTurnApiUrl(input.value);
+  els.lobbyNetStatus.textContent = ok
+    ? 'TURN relay saved! Tap Create Room or Join again.'
+    : 'Invalid TURN API URL — check link and try again.';
+  els.lobbyNetStatus.className = `status-line ${ok ? 'connected' : 'error'}`;
 });
 els.btnLobbyVoice.addEventListener('click', () => void net.enableVoice());
 els.btnLobbyMicMute.addEventListener('click', () => net.toggleMicMute());
@@ -916,9 +961,16 @@ els.touchDown.addEventListener('pointerdown', () => engine.triggerAction('slide'
 // ---------------- AUTO-JOIN INVITE LINK + PWA INSTALL ----------------
 const urlRoom = new URLSearchParams(window.location.search).get('room');
 if (urlRoom) {
-  els.inputJoinCode.value = urlRoom.toUpperCase();
-  refreshLobbyUi();
-  els.screenPartners.classList.remove('hidden');
+  const cleanRoom = urlRoom.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleanRoom.length >= 4) {
+    els.inputJoinCode.value = cleanRoom;
+    refreshLobbyUi();
+    els.screenPartners.classList.remove('hidden');
+    els.lobbyNetStatus.textContent = `Invite link detected — auto-joining room ${cleanRoom}...`;
+    window.setTimeout(() => {
+      void net.joinRoom(cleanRoom);
+    }, 350);
+  }
 }
 
 interface BeforeInstallPromptEvent extends Event {
