@@ -602,7 +602,7 @@ function renderStoreGrid(): void {
       btnLabel = 'Equipped ✓';
     } else if (!owned && item.tier === 'coins') {
       btnClass = 'coins';
-      btnLabel = `Unlock ${item.coinPrice} 🪙`;
+      btnLabel = `Unlock · ${item.coinPrice} Coins`;
     } else if (!owned && item.tier === 'iap') {
       btnClass = 'iap';
       btnLabel = `₹${item.iapPriceInr} (Preview)`;
