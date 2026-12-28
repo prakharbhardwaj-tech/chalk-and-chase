@@ -1,7 +1,9 @@
 import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import type { ControlAction, PartnersMatchConfig } from './constants.ts';
+import { MqttWssRelay, RELAY_BROKERS } from './wssRelay.ts';
 
 const PEER_PREFIX = 'chalkchase-v1-';
+const RELAY_TOPIC_PREFIX = 'chalk-and-chase/v1/';
 const TURN_API_KEY_STORAGE = 'chalk_and_chase_turn_url_v1';
 
 export type NetStatus = 'idle' | 'connecting' | 'waiting' | 'connected' | 'error';
@@ -47,6 +49,10 @@ export type NetMessage =
   | { type: 'rematch' }
   | { type: 'leave' };
 
+type RelayEnvelope =
+  | { v: 1; s: string; c: 'hello' | 'ack' | 'ping' | 'leave' }
+  | { v: 1; s: string; m: NetMessage };
+
 export interface VoiceState {
   enabled: boolean;
   muted: boolean;
@@ -63,6 +69,13 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
+function makeSenderId(): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let id = '';
+  for (let i = 0; i < 8; i++) id += chars[Math.floor(Math.random() * chars.length)];
+  return id;
+}
+
 export class PartnersNet {
   private peer: Peer | null = null;
   private dataConn: DataConnection | null = null;
@@ -73,20 +86,32 @@ export class PartnersNet {
   private selfAnalyser: AnalyserNode | null = null;
   private remoteAnalyser: AnalyserNode | null = null;
   private levelTimer = 0;
-  private connectTimeout = 0;
+  private voiceTimeout = 0;
   private reconnectTimer = 0;
-  private guestRetryCount = 0;
+  private peerReconnectTimer = 0;
+  private relayHeartbeatTimer = 0;
+  private relayHelloTimer = 0;
+  private relaySearchTimer = 0;
+  private relay: MqttWssRelay | null = null;
+  private senderId = makeSenderId();
+  private partnerSenderId = '';
+  private lastPartnerSeenAt = 0;
+  private guestBrokersTried = new Set<number>();
+  private hostBrokerFailures = 0;
+  private sessionSeq = 0;
   private destroyedByUser = false;
   private customIceServers: RTCIceServer[] | null = null;
   private visHandler: () => void;
   private onlineHandler: () => void;
 
   roomCode = '';
+  brokerIndex = 0;
   isHost = false;
   status: NetStatus = 'idle';
   statusText = '';
   partnerConnected = false;
   natBlocked = false;
+  transportMode: 'none' | 'relay' | 'p2p' = 'none';
 
   voice: VoiceState = {
     enabled: false,
@@ -106,21 +131,47 @@ export class PartnersNet {
     this.remoteAudio.autoplay = true;
     this.remoteAudio.setAttribute('playsinline', 'true');
 
-    // Auto-recover signaling WebSocket when Host returns from WhatsApp / background tab!
+    // Auto-recover both WSS relay and PeerJS signaling when returning from WhatsApp / background tab
     this.visHandler = () => {
-      if (document.visibilityState === 'visible' && !this.destroyedByUser && this.peer && !this.peer.destroyed) {
-        if (this.peer.disconnected) {
-          this.tryReconnectSignaling();
+      if (document.visibilityState === 'visible' && !this.destroyedByUser && this.roomCode) {
+        if ((!this.relay || !this.relay.isReady) && this.sessionSeq > 0) {
+          this.startRelay(this.brokerIndex, this.sessionSeq);
+        }
+        if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+          this.tryReconnectPeerSignaling();
         }
       }
     };
     this.onlineHandler = () => {
-      if (!this.destroyedByUser && this.peer && !this.peer.destroyed && this.peer.disconnected) {
-        this.tryReconnectSignaling();
+      if (!this.destroyedByUser && this.roomCode) {
+        if ((!this.relay || !this.relay.isReady) && this.sessionSeq > 0) {
+          this.startRelay(this.brokerIndex, this.sessionSeq);
+        }
+        if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+          this.tryReconnectPeerSignaling();
+        }
       }
     };
     document.addEventListener('visibilitychange', this.visHandler);
     window.addEventListener('online', this.onlineHandler);
+  }
+
+  isP2pDataOpen(): boolean {
+    return Boolean(this.dataConn && this.dataConn.open);
+  }
+
+  /**
+   * 20Hz over direct WebRTC P2P; ~10.5Hz over zero-config WSS relay to stay light & smooth.
+   */
+  getSyncIntervalSec(): number {
+    return this.isP2pDataOpen() ? 0.05 : 0.095;
+  }
+
+  getTransportLabel(): string {
+    if (!this.partnerConnected) return '';
+    if (this.isP2pDataOpen()) return 'Direct P2P';
+    if (this.relay?.isReady) return 'Auto Relay';
+    return 'Connected';
   }
 
   private generateCode(): string {
@@ -140,23 +191,28 @@ export class PartnersNet {
     this.onVoiceChange({ ...this.voice });
   }
 
-  private clearConnectTimeout(): void {
-    if (this.connectTimeout) {
-      clearTimeout(this.connectTimeout);
-      this.connectTimeout = 0;
-    }
+  private clearRelayTimers(): void {
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = 0; }
+    if (this.relayHeartbeatTimer) { clearInterval(this.relayHeartbeatTimer); this.relayHeartbeatTimer = 0; }
+    if (this.relayHelloTimer) { clearInterval(this.relayHelloTimer); this.relayHelloTimer = 0; }
+    if (this.relaySearchTimer) { clearTimeout(this.relaySearchTimer); this.relaySearchTimer = 0; }
   }
 
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = 0;
-    }
+  private clearPeerTimers(): void {
+    if (this.peerReconnectTimer) { clearTimeout(this.peerReconnectTimer); this.peerReconnectTimer = 0; }
+    if (this.voiceTimeout) { clearTimeout(this.voiceTimeout); this.voiceTimeout = 0; }
+  }
+
+  private updateTransportMode(): void {
+    if (this.isP2pDataOpen()) this.transportMode = 'p2p';
+    else if (this.partnerConnected && this.relay?.isReady) this.transportMode = 'relay';
+    else this.transportMode = 'none';
   }
 
   /**
    * Optional user-provided free Metered TURN REST URL (saved only in browser localStorage).
-   * Enables relay traversal on strict Indian 4G/5G symmetric NATs (Jio/Airtel/Vi).
+   * Not required for gameplay sync (handled by zero-config WSS relay), only useful if you want
+   * direct WebRTC Voice Chat across strict Indian 4G/5G symmetric NATs.
    */
   getTurnApiUrl(): string {
     try {
@@ -215,20 +271,240 @@ export class PartnersNet {
       secure: true,
       pingInterval: 4000,
       debug: 1,
-      config: {
-        iceServers,
-      },
+      config: { iceServers },
     };
   }
 
-  private tryReconnectSignaling(): void {
+  private tryReconnectPeerSignaling(): void {
     if (!this.peer || this.peer.destroyed || this.destroyedByUser) return;
     if (this.peer.disconnected) {
-      this.setStatus('connecting', 'Reconnecting room signal...');
       try {
         this.peer.reconnect();
       } catch {
         // ignore if reconnect already in progress
+      }
+    }
+  }
+
+  private sendEnvelope(env: RelayEnvelope): boolean {
+    if (!this.relay || !this.relay.isReady) return false;
+    try {
+      return this.relay.publish(JSON.stringify(env));
+    } catch {
+      return false;
+    }
+  }
+
+  private startRelay(brokerIdx: number, seq: number): void {
+    if (this.destroyedByUser || seq !== this.sessionSeq) return;
+    this.clearRelayTimers();
+    if (this.relay) {
+      const old = this.relay;
+      this.relay = null;
+      old.close();
+    }
+
+    this.brokerIndex = Math.max(0, Math.min(RELAY_BROKERS.length - 1, brokerIdx));
+    const subTopic = `${RELAY_TOPIC_PREFIX}${this.roomCode}/${this.isHost ? 'to-host' : 'to-guest'}`;
+    const pubTopic = `${RELAY_TOPIC_PREFIX}${this.roomCode}/${this.isHost ? 'to-guest' : 'to-host'}`;
+    const willPayload = JSON.stringify({ v: 1, s: this.senderId, c: 'leave' } satisfies RelayEnvelope);
+
+    const relay = new MqttWssRelay({
+      brokerIndex: this.brokerIndex,
+      subTopic,
+      pubTopic,
+      willTopic: pubTopic,
+      willPayload,
+      onReady: () => {
+        if (this.destroyedByUser || seq !== this.sessionSeq || this.relay !== relay) return;
+        this.hostBrokerFailures = 0;
+        this.updateTransportMode();
+
+        if (this.isHost) {
+          if (this.partnerConnected) {
+            this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
+          } else {
+            this.setStatus('waiting', `Room READY: ${this.roomCode} — share link! Works on 4G/5G & Wi-Fi.`);
+          }
+          // Announce presence cleanly & keep checking liveness
+          this.sendEnvelope({ v: 1, s: this.senderId, c: 'ping' });
+          this.startHeartbeat();
+        } else {
+          if (this.partnerConnected) {
+            this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
+            this.sendEnvelope({ v: 1, s: this.senderId, c: 'ping' });
+            this.startHeartbeat();
+          } else {
+            this.setStatus('connecting', `Relay ready — joining room ${this.roomCode}...`);
+            this.sendEnvelope({ v: 1, s: this.senderId, c: 'hello' });
+            this.relayHelloTimer = window.setInterval(() => {
+              if (this.partnerConnected || this.destroyedByUser || seq !== this.sessionSeq) {
+                if (this.relayHelloTimer) { clearInterval(this.relayHelloTimer); this.relayHelloTimer = 0; }
+                return;
+              }
+              this.sendEnvelope({ v: 1, s: this.senderId, c: 'hello' });
+            }, 1050);
+
+            // If no Host reply arrives on this broker within 4.2s, try the backup broker too
+            this.guestBrokersTried.add(this.brokerIndex);
+            this.relaySearchTimer = window.setTimeout(() => {
+              if (this.partnerConnected || this.destroyedByUser || seq !== this.sessionSeq) return;
+              const nextIdx = RELAY_BROKERS.findIndex((_, i) => !this.guestBrokersTried.has(i));
+              if (nextIdx >= 0) {
+                this.setStatus('connecting', `Checking backup relay for room ${this.roomCode}...`);
+                this.startRelay(nextIdx, seq);
+              } else {
+                this.setStatus(
+                  'error',
+                  `Room ${this.roomCode} not active yet — ask Host to create the room & keep tab open, then tap Join.`,
+                );
+                if (this.relayHelloTimer) { clearInterval(this.relayHelloTimer); this.relayHelloTimer = 0; }
+              }
+            }, 4200);
+          }
+        }
+      },
+      onMessage: (_topic, payloadText) => {
+        if (this.destroyedByUser || seq !== this.sessionSeq || this.relay !== relay) return;
+        this.handleRelayPayload(payloadText);
+      },
+      onClose: (intentional, reason) => {
+        if (this.relay !== relay || intentional || this.destroyedByUser || seq !== this.sessionSeq) return;
+        this.relay = null;
+        this.updateTransportMode();
+
+        if (this.isHost) {
+          this.hostBrokerFailures += 1;
+          // If Host has not paired yet and primary broker failed, fail over to backup broker
+          const nextIdx =
+            !this.partnerConnected && this.hostBrokerFailures >= 1
+              ? (this.brokerIndex + 1) % RELAY_BROKERS.length
+              : this.brokerIndex;
+          if (!this.partnerConnected) {
+            this.setStatus('connecting', `${reason} — switching relay...`);
+          }
+          this.reconnectTimer = window.setTimeout(() => this.startRelay(nextIdx, seq), 1200);
+        } else {
+          this.guestBrokersTried.add(this.brokerIndex);
+          if (!this.partnerConnected) {
+            const nextIdx = RELAY_BROKERS.findIndex((_, i) => !this.guestBrokersTried.has(i));
+            if (nextIdx >= 0) {
+              this.setStatus('connecting', `Switching to backup relay for ${this.roomCode}...`);
+              this.reconnectTimer = window.setTimeout(() => this.startRelay(nextIdx, seq), 250);
+              return;
+            }
+          }
+          this.reconnectTimer = window.setTimeout(() => this.startRelay(this.brokerIndex, seq), 1500);
+        }
+      },
+    });
+
+    this.relay = relay;
+    relay.connect(4500);
+  }
+
+  private startHeartbeat(): void {
+    if (this.relayHeartbeatTimer) clearInterval(this.relayHeartbeatTimer);
+    this.relayHeartbeatTimer = window.setInterval(() => {
+      if (this.destroyedByUser || !this.relay?.isReady) return;
+      this.sendEnvelope({ v: 1, s: this.senderId, c: 'ping' });
+      if (this.partnerConnected && !this.isP2pDataOpen() && Date.now() - this.lastPartnerSeenAt > 18000) {
+        this.handlePartnerLost('Partner connection timed out.');
+      }
+    }, 4500);
+  }
+
+  private markPartnerConnected(via: 'relay' | 'p2p', senderId?: string): void {
+    if (this.relayHelloTimer) { clearInterval(this.relayHelloTimer); this.relayHelloTimer = 0; }
+    if (this.relaySearchTimer) { clearTimeout(this.relaySearchTimer); this.relaySearchTimer = 0; }
+    this.lastPartnerSeenAt = Date.now();
+    const senderChanged = Boolean(senderId && this.partnerSenderId && senderId !== this.partnerSenderId);
+    if (senderId) this.partnerSenderId = senderId;
+
+    const wasConnected = this.partnerConnected;
+    this.partnerConnected = true;
+    this.updateTransportMode();
+
+    if (!wasConnected || senderChanged) {
+      if (via === 'relay') this.startHeartbeat();
+      this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
+    } else if (via === 'p2p') {
+      // Quietly note upgrade to lower-latency direct P2P
+      this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
+    }
+
+    if (via === 'p2p' && this.voice.enabled && this.localStream && !this.mediaConn) {
+      this.callPartnerVoice();
+    }
+  }
+
+  private handlePartnerLost(reason: string): void {
+    if (this.isP2pDataOpen()) return;
+    if (!this.partnerConnected) return;
+    this.partnerConnected = false;
+    this.partnerSenderId = '';
+    this.updateTransportMode();
+    this.voice.partnerConnected = false;
+    this.voice.partnerSpeaking = false;
+    this.emitVoice();
+    if (!this.destroyedByUser) {
+      this.setStatus('waiting', reason);
+    }
+  }
+
+  private handleRelayPayload(payloadText: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payloadText);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+    const env = parsed as Partial<RelayEnvelope>;
+    if (env.v !== 1 || typeof env.s !== 'string' || env.s === this.senderId) return;
+
+    if ('c' in env && typeof env.c === 'string') {
+      if (env.c === 'hello') {
+        if (this.isHost) {
+          this.sendEnvelope({ v: 1, s: this.senderId, c: 'ack' });
+          this.markPartnerConnected('relay', env.s);
+        }
+        return;
+      }
+      if (env.c === 'ack') {
+        this.markPartnerConnected('relay', env.s);
+        return;
+      }
+      if (env.c === 'ping') {
+        if (this.partnerSenderId && env.s === this.partnerSenderId) {
+          this.lastPartnerSeenAt = Date.now();
+        } else if (!this.partnerConnected && !this.isHost) {
+          // Host is online on this room — immediately say hello!
+          this.sendEnvelope({ v: 1, s: this.senderId, c: 'hello' });
+        }
+        return;
+      }
+      if (env.c === 'leave') {
+        if (!this.partnerSenderId || env.s === this.partnerSenderId) {
+          this.handlePartnerLost('Partner disconnected.');
+        }
+        return;
+      }
+    }
+
+    if ('m' in env && env.m && typeof env.m === 'object' && 'type' in env.m) {
+      const msg = env.m as NetMessage;
+      if (typeof msg.type !== 'string') return;
+      if (msg.type === 'leave') {
+        if (!this.partnerSenderId || env.s === this.partnerSenderId) {
+          this.handlePartnerLost('Partner left the room.');
+        }
+        return;
+      }
+      this.markPartnerConnected('relay', env.s);
+      // Avoid duplicate delivery if direct WebRTC P2P is already handling live traffic
+      if (!this.isP2pDataOpen() || msg.type === 'lobby_config' || msg.type === 'start_match' || msg.type === 'rematch' || msg.type === 'player_name') {
+        this.onMessage(msg);
       }
     }
   }
@@ -238,128 +514,126 @@ export class PartnersNet {
     this.destroyedByUser = false;
     this.isHost = true;
     this.natBlocked = false;
+    this.hostBrokerFailures = 0;
+    this.senderId = makeSenderId();
+    this.partnerSenderId = '';
     this.roomCode = this.generateCode();
-    this.setStatus('connecting', 'Registering room on server...');
+    this.brokerIndex = 0;
+    this.sessionSeq += 1;
+    const seq = this.sessionSeq;
 
+    this.setStatus('connecting', 'Creating room on auto relay...');
+    this.startRelay(0, seq);
+
+    // Best-effort parallel PeerJS setup for direct low-latency P2P upgrade & Voice Chat
     const iceServers = await this.loadIceServersIfNeeded();
-    if (this.destroyedByUser) return this.roomCode;
-
-    const peer = new Peer(`${PEER_PREFIX}${this.roomCode}`, this.peerOptions(iceServers));
-    this.peer = peer;
-
-    peer.on('open', () => {
-      if (this.partnerConnected) {
-        this.setStatus('connected', `Connected in room ${this.roomCode}!`);
-      } else {
-        this.setStatus('waiting', `Room READY: ${this.roomCode} — share link & keep this tab open!`);
-      }
-    });
-
-    peer.on('connection', (conn) => {
-      this.setStatus('connecting', 'Partner found! Connecting...');
-      this.attachDataConn(conn);
-    });
-
-    peer.on('call', (call) => {
-      this.handleIncomingCall(call);
-    });
-
-    peer.on('error', (err) => {
-      const eType = (err as { type?: string }).type || '';
-      if (eType === 'unavailable-id') {
-        void this.hostRoom();
-        return;
-      }
-      if (eType === 'network' || eType === 'server-error' || eType === 'socket-error') {
-        this.setStatus('error', 'Server hiccup — retrying room signal...');
-        this.clearReconnectTimer();
-        this.reconnectTimer = window.setTimeout(() => this.tryReconnectSignaling(), 1800);
-        return;
-      }
-      this.setStatus('error', err.message || 'Connection error. Tap Create Room again.');
-    });
-
-    peer.on('disconnected', () => {
-      if (this.destroyedByUser) return;
-      if (!this.partnerConnected) {
-        this.setStatus('connecting', 'Tab paused / network blip — reconnecting room...');
-      }
-      this.clearReconnectTimer();
-      this.reconnectTimer = window.setTimeout(() => this.tryReconnectSignaling(), 1200);
-    });
+    if (this.destroyedByUser || seq !== this.sessionSeq) return this.roomCode;
+    this.startHostPeer(iceServers, seq);
 
     return this.roomCode;
   }
 
-  async joinRoom(rawCode: string, isRetry = false): Promise<void> {
+  private startHostPeer(iceServers: RTCIceServer[], seq: number): void {
+    const peer = new Peer(`${PEER_PREFIX}${this.roomCode}`, this.peerOptions(iceServers));
+    this.peer = peer;
+
+    peer.on('connection', (conn) => {
+      if (seq !== this.sessionSeq) return;
+      this.attachDataConn(conn);
+    });
+
+    peer.on('call', (call) => {
+      if (seq !== this.sessionSeq) return;
+      this.handleIncomingCall(call);
+    });
+
+    peer.on('error', () => {
+      // Never overwrite working WSS relay status with PeerJS P2P errors
+      if (this.destroyedByUser || seq !== this.sessionSeq) return;
+      this.clearPeerTimers();
+      this.peerReconnectTimer = window.setTimeout(() => this.tryReconnectPeerSignaling(), 3000);
+    });
+
+    peer.on('disconnected', () => {
+      if (this.destroyedByUser || seq !== this.sessionSeq) return;
+      this.clearPeerTimers();
+      this.peerReconnectTimer = window.setTimeout(() => this.tryReconnectPeerSignaling(), 2000);
+    });
+  }
+
+  async joinRoom(rawCode: string, preferredBrokerIndex?: number): Promise<void> {
     const clean = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (clean.length < 4) {
       this.setStatus('error', 'Enter a valid 6-character room code.');
       return;
     }
 
-    if (!isRetry) {
-      this.guestRetryCount = 0;
-    }
-
     this.disconnect();
     this.destroyedByUser = false;
     this.isHost = false;
     this.natBlocked = false;
+    this.guestBrokersTried.clear();
+    this.senderId = makeSenderId();
+    this.partnerSenderId = '';
     this.roomCode = clean;
-    this.setStatus('connecting', isRetry ? `Retrying room ${clean}...` : `Connecting to room ${clean}...`);
+    this.brokerIndex =
+      typeof preferredBrokerIndex === 'number' && preferredBrokerIndex >= 0 && preferredBrokerIndex < RELAY_BROKERS.length
+        ? preferredBrokerIndex
+        : 0;
+    this.sessionSeq += 1;
+    const seq = this.sessionSeq;
 
+    this.setStatus('connecting', `Connecting to room ${clean}...`);
+    this.startRelay(this.brokerIndex, seq);
+
+    // Best-effort parallel PeerJS connection for direct P2P upgrade & Voice Chat
     const iceServers = await this.loadIceServersIfNeeded();
-    if (this.destroyedByUser) return;
+    if (this.destroyedByUser || seq !== this.sessionSeq) return;
+    this.startGuestPeer(clean, iceServers, seq);
+  }
 
+  private startGuestPeer(cleanCode: string, iceServers: RTCIceServer[], seq: number): void {
     const peer = new Peer(this.peerOptions(iceServers));
     this.peer = peer;
 
     peer.on('open', () => {
-      this.setStatus('connecting', `Found server — dialing room ${clean}...`);
-      const conn = peer.connect(`${PEER_PREFIX}${clean}`, {
+      if (this.destroyedByUser || seq !== this.sessionSeq) return;
+      const conn = peer.connect(`${PEER_PREFIX}${cleanCode}`, {
         reliable: true,
         serialization: 'json',
       });
       this.attachDataConn(conn);
-
-      this.clearConnectTimeout();
-      this.connectTimeout = window.setTimeout(() => {
-        if (this.partnerConnected) return;
-        if (this.guestRetryCount < 1) {
-          this.guestRetryCount += 1;
-          void this.joinRoom(clean, true);
-        } else {
-          this.natBlocked = true;
-          this.setStatus(
-            'error',
-            `Could not finish direct link to ${clean} (mobile 4G/5G NAT blocked). Put both phones on the same Wi-Fi, or add a free TURN relay below!`,
-          );
-        }
-      }, 9500);
     });
 
     peer.on('call', (call) => {
+      if (seq !== this.sessionSeq) return;
       this.handleIncomingCall(call);
     });
 
     peer.on('error', (err) => {
-      this.clearConnectTimeout();
+      if (this.destroyedByUser || seq !== this.sessionSeq) return;
       const eType = (err as { type?: string }).type || '';
-      if (eType === 'peer-unavailable') {
-        this.setStatus(
-          'error',
-          `Room ${clean} not found — ask Host to keep the game tab open (or create a fresh room).`,
-        );
+      if (eType === 'peer-unavailable' && !this.isP2pDataOpen()) {
+        // Host PeerJS may still be registering on 0.peerjs.com — retry quietly once
+        this.clearPeerTimers();
+        this.peerReconnectTimer = window.setTimeout(() => {
+          if (this.destroyedByUser || seq !== this.sessionSeq || this.isP2pDataOpen()) return;
+          const retryConn = peer.connect(`${PEER_PREFIX}${cleanCode}`, {
+            reliable: true,
+            serialization: 'json',
+          });
+          this.attachDataConn(retryConn);
+        }, 2600);
         return;
       }
-      this.setStatus('error', `Could not join ${clean}: ${err.message || 'connection failed'}`);
+      // Relay already handles gameplay; only mark NAT note if voice is attempted
+      this.natBlocked = true;
     });
 
     peer.on('disconnected', () => {
-      if (this.destroyedByUser || this.partnerConnected) return;
-      this.clearReconnectTimer();
-      this.reconnectTimer = window.setTimeout(() => this.tryReconnectSignaling(), 1200);
+      if (this.destroyedByUser || seq !== this.sessionSeq) return;
+      this.clearPeerTimers();
+      this.peerReconnectTimer = window.setTimeout(() => this.tryReconnectPeerSignaling(), 2000);
     });
   }
 
@@ -373,56 +647,53 @@ export class PartnersNet {
     }
     this.dataConn = conn;
 
-    const markConnected = () => {
-      if (this.partnerConnected && this.dataConn === conn) return;
-      this.clearConnectTimeout();
+    const onOpen = () => {
+      if (this.dataConn !== conn) return;
       this.natBlocked = false;
-      this.partnerConnected = true;
-      this.setStatus('connected', `Connected in room ${this.roomCode}!`);
-      if (this.voice.enabled && this.localStream && !this.mediaConn) {
-        this.callPartnerVoice();
-      }
+      this.markPartnerConnected('p2p');
     };
 
-    if (conn.open) markConnected();
+    if (conn.open) onOpen();
 
-    conn.on('open', markConnected);
+    conn.on('open', onOpen);
     conn.on('data', (raw) => {
       if (raw && typeof raw === 'object' && 'type' in raw) {
+        this.lastPartnerSeenAt = Date.now();
         this.onMessage(raw as NetMessage);
       }
     });
     conn.on('close', () => {
       if (this.dataConn !== conn) return;
-      this.clearConnectTimeout();
-      this.partnerConnected = false;
+      this.dataConn = null;
       this.voice.partnerConnected = false;
+      this.voice.partnerSpeaking = false;
       this.emitVoice();
-      if (!this.destroyedByUser) {
-        this.setStatus('waiting', 'Partner disconnected.');
+      this.updateTransportMode();
+      // Stay connected seamlessly on WSS relay if relay is up!
+      if (this.relay?.isReady && this.partnerConnected) {
+        this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
+      } else {
+        this.handlePartnerLost('Partner disconnected.');
       }
     });
-    conn.on('error', (err) => {
-      this.clearConnectTimeout();
-      this.setStatus('error', err.message || 'Data channel error.');
+    conn.on('error', () => {
+      // Keep relay alive silently
     });
 
-    // Stack ICE state diagnostics using addEventListener (never overwrite PeerJS handlers!)
     const watchIce = () => {
       const pc = conn.peerConnection;
       if (!pc) return;
       pc.addEventListener('iceconnectionstatechange', () => {
-        if (this.partnerConnected) return;
-        const st = pc.iceConnectionState;
-        if (st === 'checking') {
-          this.setStatus('connecting', 'Partner found — negotiating network path...');
-        } else if (st === 'failed') {
-          this.clearConnectTimeout();
+        if (pc.iceConnectionState === 'failed') {
           this.natBlocked = true;
-          this.setStatus(
-            'error',
-            'Direct P2P blocked by mobile network firewall (NAT). Use same Wi-Fi on both phones or add a free TURN relay below.',
-          );
+          if (this.voice.enabled && !this.voice.partnerConnected) {
+            this.voice.error = 'Direct voice blocked by 4G/5G NAT — game sync still works via Auto Relay! Use phone call or Wi-Fi for voice.';
+            this.emitVoice();
+          }
+          // Let UI reveal optional advanced TURN toggle quietly
+          if (this.partnerConnected) {
+            this.onStatusChange(this.status, this.statusText);
+          }
         }
       });
     };
@@ -431,12 +702,27 @@ export class PartnersNet {
   }
 
   send(msg: NetMessage): void {
-    if (this.dataConn && this.dataConn.open) {
+    const sentP2p = this.dataConn && this.dataConn.open;
+    if (sentP2p) {
       try {
-        this.dataConn.send(msg);
+        this.dataConn!.send(msg);
       } catch {
-        // ignore transient drop
+        // fall through to relay below
+        this.sendEnvelope({ v: 1, s: this.senderId, m: msg });
+        return;
       }
+      if (msg.type === 'leave') {
+        this.sendEnvelope({ v: 1, s: this.senderId, c: 'leave' });
+      }
+      return;
+    }
+
+    if (this.relay?.isReady) {
+      this.sendEnvelope(
+        msg.type === 'leave'
+          ? { v: 1, s: this.senderId, c: 'leave' }
+          : { v: 1, s: this.senderId, m: msg },
+      );
     }
   }
 
@@ -459,8 +745,13 @@ export class PartnersNet {
       this.setupAnalyser(stream, true);
       this.emitVoice();
 
-      if (this.partnerConnected) {
+      if (this.isP2pDataOpen()) {
         this.callPartnerVoice();
+      } else if (this.natBlocked) {
+        this.voice.error = 'Direct P2P voice blocked by 4G/5G NAT — game runs fine via Auto Relay! Use phone call or same Wi-Fi for voice.';
+        this.emitVoice();
+      } else {
+        this.startVoiceWaitTimeout();
       }
       return true;
     } catch {
@@ -469,6 +760,20 @@ export class PartnersNet {
       this.emitVoice();
       return false;
     }
+  }
+
+  private startVoiceWaitTimeout(): void {
+    if (this.voiceTimeout) clearTimeout(this.voiceTimeout);
+    this.voiceTimeout = window.setTimeout(() => {
+      if (this.voice.enabled && !this.voice.partnerConnected && !this.destroyedByUser) {
+        this.natBlocked = true;
+        this.voice.error = 'Waiting for direct audio — if on 4G/5G, mobile NAT may block P2P voice (game sync still works!).';
+        this.emitVoice();
+        if (this.partnerConnected) {
+          this.onStatusChange(this.status, this.statusText);
+        }
+      }
+    }, 8000);
   }
 
   toggleMicMute(): boolean {
@@ -486,6 +791,7 @@ export class PartnersNet {
     try {
       const call = this.peer.call(this.dataConn.peer, this.localStream);
       this.attachMediaConn(call);
+      this.startVoiceWaitTimeout();
     } catch {
       // ignore if peer not ready
     }
@@ -500,9 +806,11 @@ export class PartnersNet {
   private attachMediaConn(call: MediaConnection): void {
     this.mediaConn = call;
     call.on('stream', (remoteStream) => {
+      if (this.voiceTimeout) { clearTimeout(this.voiceTimeout); this.voiceTimeout = 0; }
       this.remoteAudio.srcObject = remoteStream;
       void this.remoteAudio.play().catch(() => {});
       this.voice.partnerConnected = true;
+      this.voice.error = '';
       this.setupAnalyser(remoteStream, false);
       this.emitVoice();
     });
@@ -552,12 +860,21 @@ export class PartnersNet {
   }
 
   disconnect(): void {
+    if (this.relay?.isReady && this.partnerConnected) {
+      this.sendEnvelope({ v: 1, s: this.senderId, c: 'leave' });
+    }
     this.destroyedByUser = true;
-    this.clearConnectTimeout();
-    this.clearReconnectTimer();
+    this.sessionSeq += 1;
+    this.clearRelayTimers();
+    this.clearPeerTimers();
     if (this.levelTimer) {
       clearInterval(this.levelTimer);
       this.levelTimer = 0;
+    }
+    if (this.relay) {
+      const r = this.relay;
+      this.relay = null;
+      r.close();
     }
     if (this.mediaConn) {
       try { this.mediaConn.close(); } catch { /* ignore */ }
@@ -577,7 +894,9 @@ export class PartnersNet {
     }
     this.remoteAudio.srcObject = null;
     this.partnerConnected = false;
+    this.partnerSenderId = '';
     this.natBlocked = false;
+    this.transportMode = 'none';
     this.voice = {
       enabled: false,
       muted: false,

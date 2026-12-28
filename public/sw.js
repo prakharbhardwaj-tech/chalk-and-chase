@@ -1,4 +1,4 @@
-const CACHE_NAME = 'chalk-and-chase-v2';
+const CACHE_NAME = 'chalk-and-chase-v3';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

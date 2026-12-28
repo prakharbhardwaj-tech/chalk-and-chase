@@ -190,7 +190,7 @@ app.innerHTML = `
         </div>
 
         <div class="lobby-section">
-          <span class="lobby-label">1. Connect with Friend (Free WebRTC)</span>
+          <span class="lobby-label">1. Connect with Friend (Zero-Config Auto Relay)</span>
           <div class="lobby-row">
             <input class="text-input" id="input-player-name" placeholder="Your Name" maxlength="14" value="Player" />
             <button class="btn-secondary" id="btn-host-room">Create Room</button>
@@ -204,15 +204,11 @@ app.innerHTML = `
             <button class="btn-secondary" id="btn-copy-invite" style="font-size:0.78rem;padding:0.44rem 0.85rem">Copy Link</button>
             <button class="btn-secondary" id="btn-share-invite" style="font-size:0.78rem;padding:0.44rem 0.85rem">Share</button>
           </div>
-          <div class="status-line" id="lobby-net-status">Create a room or enter your friend's code.</div>
-          <div class="lobby-row hidden" id="turn-config-row" style="margin-top:0.25rem">
-            <input class="text-input" id="input-turn-url" placeholder="Free Metered TURN API URL (for 4G/5G NAT)" style="font-size:0.78rem;padding:0.42rem 0.62rem" />
-            <button class="btn-secondary" id="btn-save-turn" style="font-size:0.76rem;padding:0.42rem 0.8rem">Save Relay</button>
-          </div>
+          <div class="status-line" id="lobby-net-status">Works on Wi-Fi, 4G &amp; 5G — create a room or enter friend's code.</div>
         </div>
 
         <div class="lobby-section">
-          <span class="lobby-label">2. Live Voice Chat</span>
+          <span class="lobby-label">2. Live Voice Chat (Direct P2P)</span>
           <div class="lobby-row">
             <button class="btn-secondary" id="btn-lobby-voice">${ICONS.mic} Enable Mic</button>
             <button class="btn-secondary hidden" id="btn-lobby-mic-mute">${ICONS.mic} Mute</button>
@@ -224,6 +220,13 @@ app.innerHTML = `
             </span>
           </div>
           <div class="status-line" id="lobby-voice-status">Voice off — tap Enable Mic so you can guide &amp; coordinate!</div>
+          <details class="turn-advanced hidden" id="turn-config-details">
+            <summary>Optional: Fix 4G/5G voice with free TURN URL</summary>
+            <div class="lobby-row" style="margin-top:0.38rem">
+              <input class="text-input" id="input-turn-url" placeholder="Metered TURN API URL (optional)" style="font-size:0.76rem;padding:0.4rem 0.6rem" />
+              <button class="btn-secondary" id="btn-save-turn" style="font-size:0.74rem;padding:0.4rem 0.78rem">Save</button>
+            </div>
+          </details>
         </div>
 
         <div class="lobby-section">
@@ -706,8 +709,8 @@ function refreshLobbyUi(): void {
     btn.innerHTML = `${act.toUpperCase()}<br><small>${isHostKey ? 'Host' : 'Guest'}</small>`;
   });
 
-  const turnRow = document.getElementById('turn-config-row');
-  if (turnRow) turnRow.classList.toggle('hidden', !net.natBlocked);
+  const turnDetails = document.getElementById('turn-config-details');
+  if (turnDetails) turnDetails.classList.toggle('hidden', !net.natBlocked);
 
   if (net.partnerConnected) {
     els.btnStartMatch.disabled = !net.isHost;
@@ -765,6 +768,7 @@ net.onVoiceChange = (v: VoiceState) => {
   els.btnLobbyMicMute.innerHTML = v.muted ? `${ICONS.micOff} Unmute` : `${ICONS.mic} Mute`;
   els.dotSelfVoice.className = `voice-dot ${v.selfSpeaking ? 'speaking' : v.enabled && !v.muted ? 'live' : ''}`;
   els.dotPartnerVoice.className = `voice-dot ${v.partnerSpeaking ? 'speaking' : v.partnerConnected ? 'live' : ''}`;
+  els.lobbyVoiceStatus.className = `status-line ${v.error ? 'error' : v.partnerConnected ? 'connected' : ''}`;
   els.lobbyVoiceStatus.textContent = v.error
     ? v.error
     : v.partnerConnected
@@ -815,7 +819,7 @@ document.getElementById('btn-join-room')!.addEventListener('click', () => {
   void net.joinRoom(els.inputJoinCode.value);
 });
 document.getElementById('btn-copy-invite')!.addEventListener('click', async () => {
-  const url = `${window.location.origin}${window.location.pathname}?room=${net.roomCode}`;
+  const url = `${window.location.origin}${window.location.pathname}?room=${net.roomCode}&r=${net.brokerIndex}`;
   try {
     await navigator.clipboard.writeText(url);
     els.lobbyNetStatus.textContent = `Invite link copied! Share room ${net.roomCode} & keep this tab open.`;
@@ -824,7 +828,7 @@ document.getElementById('btn-copy-invite')!.addEventListener('click', async () =
   }
 });
 document.getElementById('btn-share-invite')!.addEventListener('click', async () => {
-  const url = `${window.location.origin}${window.location.pathname}?room=${net.roomCode}`;
+  const url = `${window.location.origin}${window.location.pathname}?room=${net.roomCode}&r=${net.brokerIndex}`;
   if (navigator.share) {
     try {
       await navigator.share({
@@ -846,12 +850,12 @@ document.getElementById('btn-share-invite')!.addEventListener('click', async () 
 });
 document.getElementById('btn-save-turn')!.addEventListener('click', async () => {
   const input = document.getElementById('input-turn-url') as HTMLInputElement;
-  els.lobbyNetStatus.textContent = 'Testing TURN relay URL...';
+  els.lobbyVoiceStatus.textContent = 'Testing TURN URL for 4G/5G voice...';
   const ok = await net.setTurnApiUrl(input.value);
-  els.lobbyNetStatus.textContent = ok
-    ? 'TURN relay saved! Tap Create Room or Join again.'
+  els.lobbyVoiceStatus.textContent = ok
+    ? 'TURN saved for voice! Re-create or re-join room to apply.'
     : 'Invalid TURN API URL — check link and try again.';
-  els.lobbyNetStatus.className = `status-line ${ok ? 'connected' : 'error'}`;
+  els.lobbyVoiceStatus.className = `status-line ${ok ? 'connected' : 'error'}`;
 });
 els.btnLobbyVoice.addEventListener('click', () => void net.enableVoice());
 els.btnLobbyMicMute.addEventListener('click', () => net.toggleMicMute());
@@ -959,7 +963,10 @@ els.touchUp.addEventListener('pointerdown', () => engine.triggerAction('jump'));
 els.touchDown.addEventListener('pointerdown', () => engine.triggerAction('slide'));
 
 // ---------------- AUTO-JOIN INVITE LINK + PWA INSTALL ----------------
-const urlRoom = new URLSearchParams(window.location.search).get('room');
+const urlParams = new URLSearchParams(window.location.search);
+const urlRoom = urlParams.get('room');
+const rawBroker = urlParams.get('r');
+const brokerHint = rawBroker !== null && /^\d+$/.test(rawBroker) ? Number(rawBroker) : undefined;
 if (urlRoom) {
   const cleanRoom = urlRoom.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (cleanRoom.length >= 4) {
@@ -968,7 +975,7 @@ if (urlRoom) {
     els.screenPartners.classList.remove('hidden');
     els.lobbyNetStatus.textContent = `Invite link detected — auto-joining room ${cleanRoom}...`;
     window.setTimeout(() => {
-      void net.joinRoom(cleanRoom);
+      void net.joinRoom(cleanRoom, brokerHint);
     }, 350);
   }
 }

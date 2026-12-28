@@ -134,6 +134,8 @@ export class GameEngine {
   private oddOwner: 'host' | 'guest' | null = null;
   private guideHidden = false;
   private guideHiddenCountdown = 0;
+  private sharedTargetX = 0;
+  private sharedTargetY = 0;
 
   private rafId = 0;
   private lastTime = 0;
@@ -396,8 +398,8 @@ export class GameEngine {
       this.distance = msg.distance;
       this.score = msg.score;
       this.coins = msg.coins;
-      this.playerX = THREE.MathUtils.lerp(this.playerX, msg.x, 0.55);
-      this.playerY = THREE.MathUtils.lerp(this.playerY, msg.y, 0.55);
+      this.sharedTargetX = msg.x;
+      this.sharedTargetY = msg.y;
       this.vy = msg.vy;
       this.lane = msg.lane;
       this.slideTimer = msg.sliding ? 0.2 : 0;
@@ -611,6 +613,10 @@ export class GameEngine {
     this.bufferedAction = action;
     this.bufferTimer = INPUT_BUFFER_TIME;
     this.tryConsumeBufferedAction();
+    if (this.isHost && (this.mode === 'guide' || this.mode === 'play_part') && this.net?.partnerConnected) {
+      this.broadcastSharedState(true, 'none');
+      this.netSyncAcc = 0;
+    }
   }
 
   private resetRunState(): void {
@@ -623,6 +629,8 @@ export class GameEngine {
     this.lane = 1;
     this.playerX = 0;
     this.playerY = 0;
+    this.sharedTargetX = 0;
+    this.sharedTargetY = 0;
     this.vy = 0;
     this.isGrounded = true;
     this.coyoteTimer = 0;
@@ -1194,6 +1202,13 @@ export class GameEngine {
         this.slideTimer = Math.max(0, this.slideTimer - dt);
       }
       this.checkCollisions();
+    } else if (isGuestShared) {
+      const prevX = this.playerX;
+      this.playerX = THREE.MathUtils.lerp(this.playerX, this.sharedTargetX, Math.min(1, dt * 15));
+      this.playerY = THREE.MathUtils.lerp(this.playerY, this.sharedTargetY, Math.min(1, dt * 15));
+      lateralVel = (this.playerX - prevX) / dt;
+      this.distance += this.currentSpeed * dt;
+      this.isGrounded = this.playerY <= 0.12;
     }
 
     // Running dust & partner bicycle interpolation
@@ -1245,22 +1260,22 @@ export class GameEngine {
     // Apply Guide Your Partner visibility rules
     this.updateGuideVisibilityRules();
 
-    // Broadcast WebRTC sync (~20Hz)
+    // Broadcast sync (20Hz on direct WebRTC P2P, ~10.5Hz on zero-config WSS relay)
     if (this.net && this.net.partnerConnected) {
       this.netSyncAcc += dt;
-      if (this.netSyncAcc >= 0.05) {
+      if (this.netSyncAcc >= this.net.getSyncIntervalSec()) {
         this.netSyncAcc = 0;
         if (this.mode === 'play_together') {
           this.net.send({
             type: 'player_state',
-            x: this.playerX,
-            y: this.playerY,
+            x: Math.round(this.playerX * 100) / 100,
+            y: Math.round(this.playerY * 100) / 100,
             lane: this.lane,
             sliding: this.slideTimer > 0,
             alive: this.selfAlive,
             score: Math.floor(this.score),
             coins: this.coins,
-            danger: this.teacherDanger,
+            danger: Math.round(this.teacherDanger * 100) / 100,
           });
         } else if (this.isHost && (this.mode === 'guide' || this.mode === 'play_part')) {
           this.broadcastSharedState(true, 'none');
@@ -1303,27 +1318,28 @@ export class GameEngine {
   }
 
   private broadcastSharedState(alive: boolean, catchReason: 'crash' | 'caught' | 'none'): void {
+    const r2 = (n: number): number => Math.round(n * 100) / 100;
     this.net?.send({
       type: 'shared_state',
-      runTime: this.runTime,
-      speed: this.currentSpeed,
-      distance: this.distance,
-      score: this.score,
+      runTime: r2(this.runTime),
+      speed: r2(this.currentSpeed),
+      distance: r2(this.distance),
+      score: Math.floor(this.score),
       coins: this.coins,
-      x: this.playerX,
-      y: this.playerY,
-      vy: this.vy,
+      x: r2(this.playerX),
+      y: r2(this.playerY),
+      vy: r2(this.vy),
       lane: this.lane,
       sliding: this.slideTimer > 0,
-      boostTimer: this.boostTimer,
-      stumbleTimer: this.stumbleTimer,
-      danger: this.teacherDanger,
+      boostTimer: r2(this.boostTimer),
+      stumbleTimer: r2(this.stumbleTimer),
+      danger: r2(this.teacherDanger),
       alive,
       catchReason,
       turnCount: this.turnCount,
       oddOwner: this.oddOwner,
       guideHidden: this.guideHidden,
-      guideHiddenCountdown: this.guideHiddenCountdown,
+      guideHiddenCountdown: Math.max(0, Math.ceil(this.guideHiddenCountdown)),
     });
   }
 
