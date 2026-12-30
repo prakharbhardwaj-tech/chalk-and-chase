@@ -132,6 +132,7 @@ app.innerHTML = `
         <div class="mode-hud-bar hidden" id="hud-mode-bar"></div>
         <div class="toast-banner hidden" id="hud-toast"></div>
       </div>
+      <div class="countdown-overlay hidden" id="hud-countdown" aria-live="polite"></div>
 
       <div class="touch-controls" aria-label="Touch Controls">
         <div class="touch-cluster">
@@ -353,6 +354,7 @@ const els = {
   hudDangerFill: document.getElementById('hud-danger-fill')!,
   hudToast: document.getElementById('hud-toast')!,
   hudModeBar: document.getElementById('hud-mode-bar')!,
+  hudCountdown: document.getElementById('hud-countdown')!,
   btnMicHud: document.getElementById('btn-mic-hud')!,
   btnMuteTitle: document.getElementById('btn-mute-title')!,
   btnMuteHud: document.getElementById('btn-mute-hud')!,
@@ -530,6 +532,17 @@ function renderHud(snap: HudSnapshot): void {
           els.hudModeBar.innerHTML = `<span class="mode-pill blind">YOUR KEYS: ${snap.myAssignedControls.map((k) => k.toUpperCase()).join(' + ')}</span>`;
         }
       }
+      if (snap.syncLagging) {
+        els.hudModeBar.innerHTML += `<span class="mode-pill turn-wait">RE-SYNCING...</span>`;
+      }
+    }
+
+    if (snap.countdownText) {
+      els.hudCountdown.classList.remove('hidden');
+      els.hudCountdown.classList.toggle('syncing', snap.countdownText === 'SYNCING...');
+      els.hudCountdown.textContent = snap.countdownText;
+    } else {
+      els.hudCountdown.classList.add('hidden');
     }
 
     if (snap.toastText) {
@@ -793,7 +806,7 @@ net.onMessage = (msg) => {
     refreshLobbyUi();
   } else if (msg.type === 'start_match') {
     els.screenPartners.classList.add('hidden');
-    engine.startPartnersMatch({ ...msg.config, isHost: false });
+    engine.startPartnersMatch({ ...msg.config, isHost: false }, true);
   } else if (msg.type === 'rematch') {
     els.screenPartners.classList.remove('hidden');
     engine.returnToTitle();
@@ -925,9 +938,9 @@ document.getElementById('btn-assign-random')!.addEventListener('click', () => {
 els.btnStartMatch.addEventListener('click', () => {
   if (!net.isHost || !net.partnerConnected) return;
   const cfg = buildLobbyConfig();
-  net.send({ type: 'start_match', config: cfg });
   els.screenPartners.classList.add('hidden');
-  engine.startPartnersMatch({ ...cfg, isHost: true });
+  engine.startPartnersMatch({ ...cfg, isHost: true }, true);
+  net.send({ type: 'start_match', config: cfg });
 });
 document.getElementById('btn-test-mode-local')!.addEventListener('click', () => {
   const cfg = buildLobbyConfig();

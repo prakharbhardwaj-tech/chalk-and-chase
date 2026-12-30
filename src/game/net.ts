@@ -11,10 +11,16 @@ export type NetStatus = 'idle' | 'connecting' | 'waiting' | 'connected' | 'error
 export type NetMessage =
   | { type: 'lobby_config'; config: Omit<PartnersMatchConfig, 'isHost'> }
   | { type: 'start_match'; config: Omit<PartnersMatchConfig, 'isHost'> }
+  | { type: 'match_ready'; matchId: number }
+  | { type: 'match_go'; matchId: number; countdownMs: number }
   | { type: 'player_name'; name: string; studentId: string; cycleId: string }
   | { type: 'input_action'; action: ControlAction }
   | {
       type: 'player_state';
+      matchId: number;
+      seq: number;
+      distance: number;
+      speed: number;
       x: number;
       y: number;
       lane: 0 | 1 | 2;
@@ -26,6 +32,8 @@ export type NetMessage =
     }
   | {
       type: 'shared_state';
+      matchId: number;
+      seq: number;
       runTime: number;
       speed: number;
       distance: number;
@@ -51,6 +59,7 @@ export type NetMessage =
 
 type RelayEnvelope =
   | { v: 1; s: string; c: 'hello' | 'ack' | 'ping' | 'leave' }
+  | { v: 1; s: string; c: 'tping' | 'tpong'; t0: number }
   | { v: 1; s: string; m: NetMessage };
 
 export interface VoiceState {
@@ -92,10 +101,14 @@ export class PartnersNet {
   private relayHeartbeatTimer = 0;
   private relayHelloTimer = 0;
   private relaySearchTimer = 0;
+  private p2pPingTimer = 0;
   private relay: MqttWssRelay | null = null;
   private senderId = makeSenderId();
   private partnerSenderId = '';
   private lastPartnerSeenAt = 0;
+  private lastP2pRxAt = 0;
+  private estimatedOneWayMs = 95;
+  private hasRttSample = false;
   private guestBrokersTried = new Set<number>();
   private hostBrokerFailures = 0;
   private sessionSeq = 0;
@@ -161,15 +174,42 @@ export class PartnersNet {
   }
 
   /**
-   * 20Hz over direct WebRTC P2P; ~10.5Hz over zero-config WSS relay to stay light & smooth.
+   * True only when WebRTC DataChannel is open AND confirmed bidirectionally alive
+   * within the last 3.2s (protects against silent half-open 4G/5G NAT freezes!).
+   */
+  isP2pHealthy(): boolean {
+    return this.isP2pDataOpen() && Date.now() - this.lastP2pRxAt < 3200;
+  }
+
+  getEstimatedOneWayMs(): number {
+    return this.estimatedOneWayMs;
+  }
+
+  getEstimatedOneWaySec(): number {
+    return Math.min(0.32, Math.max(0, this.estimatedOneWayMs / 1000));
+  }
+
+  private recordRttSample(rttMs: number): void {
+    if (!Number.isFinite(rttMs) || rttMs < 0 || rttMs > 2500) return;
+    const oneWay = Math.min(320, Math.max(5, rttMs * 0.5));
+    if (!this.hasRttSample) {
+      this.hasRttSample = true;
+      this.estimatedOneWayMs = oneWay;
+    } else {
+      this.estimatedOneWayMs = this.estimatedOneWayMs * 0.65 + oneWay * 0.35;
+    }
+  }
+
+  /**
+   * 20Hz over healthy direct WebRTC P2P; ~13.3Hz over zero-config WSS relay for crisp low-jitter sync.
    */
   getSyncIntervalSec(): number {
-    return this.isP2pDataOpen() ? 0.05 : 0.095;
+    return this.isP2pHealthy() ? 0.05 : 0.075;
   }
 
   getTransportLabel(): string {
     if (!this.partnerConnected) return '';
-    if (this.isP2pDataOpen()) return 'Direct P2P';
+    if (this.isP2pHealthy()) return 'Direct P2P';
     if (this.relay?.isReady) return 'Auto Relay';
     return 'Connected';
   }
@@ -201,10 +241,11 @@ export class PartnersNet {
   private clearPeerTimers(): void {
     if (this.peerReconnectTimer) { clearTimeout(this.peerReconnectTimer); this.peerReconnectTimer = 0; }
     if (this.voiceTimeout) { clearTimeout(this.voiceTimeout); this.voiceTimeout = 0; }
+    if (this.p2pPingTimer) { clearInterval(this.p2pPingTimer); this.p2pPingTimer = 0; }
   }
 
   private updateTransportMode(): void {
-    if (this.isP2pDataOpen()) this.transportMode = 'p2p';
+    if (this.isP2pHealthy()) this.transportMode = 'p2p';
     else if (this.partnerConnected && this.relay?.isReady) this.transportMode = 'relay';
     else this.transportMode = 'none';
   }
@@ -405,13 +446,16 @@ export class PartnersNet {
 
   private startHeartbeat(): void {
     if (this.relayHeartbeatTimer) clearInterval(this.relayHeartbeatTimer);
+    if (this.partnerConnected) {
+      this.sendEnvelope({ v: 1, s: this.senderId, c: 'tping', t0: Math.round(performance.now()) });
+    }
     this.relayHeartbeatTimer = window.setInterval(() => {
       if (this.destroyedByUser || !this.relay?.isReady) return;
-      this.sendEnvelope({ v: 1, s: this.senderId, c: 'ping' });
-      if (this.partnerConnected && !this.isP2pDataOpen() && Date.now() - this.lastPartnerSeenAt > 18000) {
+      this.sendEnvelope({ v: 1, s: this.senderId, c: 'tping', t0: Math.round(performance.now()) });
+      if (this.partnerConnected && !this.isP2pHealthy() && Date.now() - this.lastPartnerSeenAt > 18000) {
         this.handlePartnerLost('Partner connection timed out.');
       }
-    }, 4500);
+    }, 2200);
   }
 
   private markPartnerConnected(via: 'relay' | 'p2p', senderId?: string): void {
@@ -428,8 +472,8 @@ export class PartnersNet {
     if (!wasConnected || senderChanged) {
       if (via === 'relay') this.startHeartbeat();
       this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
-    } else if (via === 'p2p') {
-      // Quietly note upgrade to lower-latency direct P2P
+    } else if (via === 'p2p' && this.isP2pHealthy()) {
+      // Quietly note upgrade to verified lower-latency direct P2P
       this.setStatus('connected', `Connected in room ${this.roomCode} (${this.getTransportLabel()})!`);
     }
 
@@ -439,7 +483,7 @@ export class PartnersNet {
   }
 
   private handlePartnerLost(reason: string): void {
-    if (this.isP2pDataOpen()) return;
+    if (this.isP2pHealthy()) return;
     if (!this.partnerConnected) return;
     this.partnerConnected = false;
     this.partnerSenderId = '';
@@ -475,6 +519,22 @@ export class PartnersNet {
         this.markPartnerConnected('relay', env.s);
         return;
       }
+      if (env.c === 'tping' && typeof env.t0 === 'number') {
+        if (this.partnerSenderId && env.s === this.partnerSenderId) {
+          this.lastPartnerSeenAt = Date.now();
+          this.sendEnvelope({ v: 1, s: this.senderId, c: 'tpong', t0: env.t0 });
+        } else if (!this.partnerConnected && !this.isHost) {
+          this.sendEnvelope({ v: 1, s: this.senderId, c: 'hello' });
+        }
+        return;
+      }
+      if (env.c === 'tpong' && typeof env.t0 === 'number') {
+        if (this.partnerSenderId && env.s === this.partnerSenderId) {
+          this.lastPartnerSeenAt = Date.now();
+          this.recordRttSample(performance.now() - env.t0);
+        }
+        return;
+      }
       if (env.c === 'ping') {
         if (this.partnerSenderId && env.s === this.partnerSenderId) {
           this.lastPartnerSeenAt = Date.now();
@@ -502,8 +562,15 @@ export class PartnersNet {
         return;
       }
       this.markPartnerConnected('relay', env.s);
-      // Avoid duplicate delivery if direct WebRTC P2P is already handling live traffic
-      if (!this.isP2pDataOpen() || msg.type === 'lobby_config' || msg.type === 'start_match' || msg.type === 'rematch' || msg.type === 'player_name') {
+      // Avoid duplicate delivery only while direct WebRTC P2P is verified healthy
+      const isLifecycle =
+        msg.type === 'lobby_config' ||
+        msg.type === 'start_match' ||
+        msg.type === 'match_ready' ||
+        msg.type === 'match_go' ||
+        msg.type === 'rematch' ||
+        msg.type === 'player_name';
+      if (!this.isP2pHealthy() || isLifecycle) {
         this.onMessage(msg);
       }
     }
@@ -637,6 +704,20 @@ export class PartnersNet {
     });
   }
 
+  private startP2pPing(conn: DataConnection): void {
+    if (this.p2pPingTimer) clearInterval(this.p2pPingTimer);
+    const sendProbe = () => {
+      if (this.dataConn !== conn || !conn.open) return;
+      try {
+        conn.send({ __ccPing: 1, t0: Math.round(performance.now()) });
+      } catch {
+        // ignore transient drop
+      }
+    };
+    sendProbe();
+    this.p2pPingTimer = window.setInterval(sendProbe, 1600);
+  }
+
   private attachDataConn(conn: DataConnection): void {
     if (this.dataConn && this.dataConn !== conn) {
       try {
@@ -646,25 +727,43 @@ export class PartnersNet {
       }
     }
     this.dataConn = conn;
+    this.lastP2pRxAt = 0;
 
     const onOpen = () => {
       if (this.dataConn !== conn) return;
       this.natBlocked = false;
-      this.markPartnerConnected('p2p');
+      this.startP2pPing(conn);
+      // Do NOT mark P2P active until a bidirectional __ccPong returns!
     };
 
     if (conn.open) onOpen();
 
     conn.on('open', onOpen);
     conn.on('data', (raw) => {
-      if (raw && typeof raw === 'object' && 'type' in raw) {
-        this.lastPartnerSeenAt = Date.now();
+      if (!raw || typeof raw !== 'object') return;
+      this.lastP2pRxAt = Date.now();
+      this.lastPartnerSeenAt = Date.now();
+
+      const rec = raw as Record<string, unknown>;
+      if (rec.__ccPing === 1 && typeof rec.t0 === 'number') {
+        try { conn.send({ __ccPong: 1, t0: rec.t0 }); } catch { /* ignore */ }
+        return;
+      }
+      if (rec.__ccPong === 1 && typeof rec.t0 === 'number') {
+        this.recordRttSample(performance.now() - rec.t0);
+        this.markPartnerConnected('p2p');
+        return;
+      }
+
+      if ('type' in rec) {
         this.onMessage(raw as NetMessage);
       }
     });
     conn.on('close', () => {
       if (this.dataConn !== conn) return;
+      if (this.p2pPingTimer) { clearInterval(this.p2pPingTimer); this.p2pPingTimer = 0; }
       this.dataConn = null;
+      this.lastP2pRxAt = 0;
       this.voice.partnerConnected = false;
       this.voice.partnerSpeaking = false;
       this.emitVoice();
@@ -686,6 +785,8 @@ export class PartnersNet {
       pc.addEventListener('iceconnectionstatechange', () => {
         if (pc.iceConnectionState === 'failed') {
           this.natBlocked = true;
+          this.lastP2pRxAt = 0;
+          this.updateTransportMode();
           if (this.voice.enabled && !this.voice.partnerConnected) {
             this.voice.error = 'Direct voice blocked by 4G/5G NAT — game sync still works via Auto Relay! Use phone call or Wi-Fi for voice.';
             this.emitVoice();
@@ -702,19 +803,37 @@ export class PartnersNet {
   }
 
   send(msg: NetMessage): void {
-    const sentP2p = this.dataConn && this.dataConn.open;
-    if (sentP2p) {
-      try {
-        this.dataConn!.send(msg);
-      } catch {
-        // fall through to relay below
-        this.sendEnvelope({ v: 1, s: this.senderId, m: msg });
-        return;
-      }
-      if (msg.type === 'leave') {
-        this.sendEnvelope({ v: 1, s: this.senderId, c: 'leave' });
+    const isLifecycle =
+      msg.type === 'lobby_config' ||
+      msg.type === 'start_match' ||
+      msg.type === 'match_ready' ||
+      msg.type === 'match_go' ||
+      msg.type === 'rematch' ||
+      msg.type === 'player_name' ||
+      msg.type === 'leave';
+
+    // Always prefer the rock-solid WSS Auto Relay for match lifecycle messages when ready
+    if (isLifecycle && this.relay?.isReady) {
+      this.sendEnvelope(
+        msg.type === 'leave'
+          ? { v: 1, s: this.senderId, c: 'leave' }
+          : { v: 1, s: this.senderId, m: msg },
+      );
+      if (msg.type === 'leave' && this.dataConn && this.dataConn.open) {
+        try { this.dataConn.send(msg); } catch { /* ignore */ }
       }
       return;
+    }
+
+    // Use WebRTC DataChannel strictly when bidirectionally verified healthy (prevents half-open freezes!)
+    if (this.isP2pHealthy() && this.dataConn) {
+      try {
+        this.dataConn.send(msg);
+        return;
+      } catch {
+        this.lastP2pRxAt = 0;
+        this.updateTransportMode();
+      }
     }
 
     if (this.relay?.isReady) {
@@ -895,6 +1014,9 @@ export class PartnersNet {
     this.remoteAudio.srcObject = null;
     this.partnerConnected = false;
     this.partnerSenderId = '';
+    this.lastP2pRxAt = 0;
+    this.estimatedOneWayMs = 95;
+    this.hasRttSample = false;
     this.natBlocked = false;
     this.transportMode = 'none';
     this.voice = {

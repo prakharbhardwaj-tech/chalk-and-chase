@@ -460,6 +460,25 @@ export class SkyAndRoadWorld {
         seg.position.z -= totalLength;
       }
     }
+    this.updateAmbient(speed, dt);
+  }
+
+  /**
+   * Aligns scrolling road segments purely from world distance so scenery never drifts in co-op.
+   */
+  syncToDistance(distance: number, speed: number, dt: number): void {
+    const totalLength = SEGMENT_LENGTH * NUM_ROAD_SEGMENTS;
+    const wrapped = ((distance % totalLength) + totalLength) % totalLength;
+    for (let i = 0; i < this.segments.length; i++) {
+      let z = SEGMENT_LENGTH - i * SEGMENT_LENGTH + wrapped;
+      while (z > SEGMENT_LENGTH * 1.5) z -= totalLength;
+      while (z <= SEGMENT_LENGTH * 1.5 - totalLength) z += totalLength;
+      this.segments[i].position.z = z;
+    }
+    this.updateAmbient(speed, dt);
+  }
+
+  private updateAmbient(speed: number, dt: number): void {
     for (const c of this.clouds) {
       c.position.x += dt * 1.3;
       if (c.position.x > 120) c.position.x = -120;

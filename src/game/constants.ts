@@ -103,6 +103,8 @@ export interface HudSnapshot {
   isMyTurn: boolean;
   myAssignedControls: ControlAction[];
   currentMapId: string;
+  countdownText: string;
+  syncLagging: boolean;
 }
 
 export const PALETTE = {

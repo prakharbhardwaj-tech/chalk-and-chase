@@ -134,8 +134,21 @@ export class GameEngine {
   private oddOwner: 'host' | 'guest' | null = null;
   private guideHidden = false;
   private guideHiddenCountdown = 0;
+  private matchId = 0;
+  private stateSeq = 0;
+  private lastPartnerSeq = -1;
+  private partnerDist = 0;
+  private partnerTargetDist = 0;
+  private partnerSpeed = BASE_SPEED;
   private sharedTargetX = 0;
   private sharedTargetY = 0;
+  private sharedTargetDist = 0;
+  private lastSharedStateRxAt = 0;
+  private waitPartnerReady = false;
+  private waitPartnerTimer = 0;
+  private countdownTimer = 0;
+  private goFlashTimer = 0;
+  private countdownText = '';
 
   private rafId = 0;
   private lastTime = 0;
@@ -375,9 +388,35 @@ export class GameEngine {
   }
 
   handleNetMessage(msg: NetMessage): void {
+    if (msg.type === 'match_ready') {
+      if (this.isHost && this.waitPartnerReady && msg.matchId === this.matchId) {
+        this.launchSyncedCountdown(true);
+      }
+      return;
+    }
+    if (msg.type === 'match_go') {
+      if (!this.isHost && msg.matchId === this.matchId && (this.waitPartnerReady || this.countdownTimer > 0)) {
+        this.waitPartnerReady = false;
+        const oneWayMs = this.net?.getEstimatedOneWayMs() ?? 95;
+        const remainMs = Math.max(500, msg.countdownMs - oneWayMs);
+        this.countdownTimer = remainMs / 1000;
+        this.countdownText = String(Math.min(3, Math.max(1, Math.ceil(this.countdownTimer / 0.6))));
+        this.sound.playCycleBell();
+        this.lastTime = performance.now();
+      }
+      return;
+    }
     if (msg.type === 'player_state' && this.mode === 'play_together') {
+      if (msg.matchId !== this.matchId || msg.seq <= this.lastPartnerSeq) return;
+      this.lastPartnerSeq = msg.seq;
       this.partnerTargetX = msg.x;
       this.partnerTargetY = msg.y;
+      this.partnerSpeed = msg.speed;
+      const oneWaySec = this.net?.getEstimatedOneWaySec() ?? 0;
+      this.partnerTargetDist = msg.distance + (msg.alive ? msg.speed * oneWaySec : 0);
+      if (Math.abs(this.partnerTargetDist - this.partnerDist) > 12 || (this.partnerDist === 0 && msg.distance < 3)) {
+        this.partnerDist = this.partnerTargetDist;
+      }
       this.partnerSliding = msg.sliding;
       this.partnerScore = msg.score;
       const wasAlive = this.partnerAlive;
@@ -390,19 +429,33 @@ export class GameEngine {
       }
     } else if (msg.type === 'input_action') {
       if (this.isHost && (this.mode === 'guide' || this.mode === 'play_part')) {
+        if (this.waitPartnerReady || this.countdownTimer > 0) return;
         this.applyAuthoritativeAction(msg.action, 'guest');
       }
     } else if (msg.type === 'shared_state' && !this.isHost) {
+      if (msg.matchId !== this.matchId || msg.seq <= this.lastPartnerSeq) return;
+      this.lastPartnerSeq = msg.seq;
+      this.lastSharedStateRxAt = performance.now();
+      // Safety unblock if match_go packet was dropped
+      if (this.waitPartnerReady || this.countdownTimer > 0) {
+        this.waitPartnerReady = false;
+        this.countdownTimer = 0;
+        this.countdownText = '';
+      }
       this.runTime = msg.runTime;
       this.currentSpeed = msg.speed;
-      this.distance = msg.distance;
+      const oneWaySec = this.net?.getEstimatedOneWaySec() ?? 0;
+      this.sharedTargetDist = msg.distance + (msg.alive ? msg.speed * oneWaySec : 0);
+      if (Math.abs(this.sharedTargetDist - this.distance) > 6 || (this.distance === 0 && msg.distance < 3)) {
+        this.distance = this.sharedTargetDist;
+      }
       this.score = msg.score;
       this.coins = msg.coins;
       this.sharedTargetX = msg.x;
       this.sharedTargetY = msg.y;
       this.vy = msg.vy;
       this.lane = msg.lane;
-      this.slideTimer = msg.sliding ? 0.2 : 0;
+      this.slideTimer = msg.sliding ? 0.35 : 0;
       this.boostTimer = msg.boostTimer;
       this.stumbleTimer = msg.stumbleTimer;
       this.teacherDanger = msg.danger;
@@ -411,8 +464,23 @@ export class GameEngine {
       this.guideHidden = msg.guideHidden;
       this.guideHiddenCountdown = msg.guideHiddenCountdown;
       if (!msg.alive && this.phase === 'playing') {
+        this.distance = msg.distance;
+        this.world.syncToDistance(this.distance, 0, 0);
+        this.spawner.syncToDistance(this.distance, 0);
         this.triggerCaught(msg.catchReason === 'crash' ? 'crash' : 'caught', true);
       }
+    }
+  }
+
+  private launchSyncedCountdown(sendToGuest: boolean): void {
+    this.waitPartnerReady = false;
+    this.countdownTimer = 1.8;
+    this.countdownText = '3';
+    this.goFlashTimer = 0;
+    this.sound.playCycleBell();
+    this.lastTime = performance.now();
+    if (sendToGuest) {
+      this.net?.send({ type: 'match_go', matchId: this.matchId, countdownMs: 1800 });
     }
   }
 
@@ -466,7 +534,7 @@ export class GameEngine {
     this.emitHud();
   }
 
-  startPartnersMatch(config: PartnersMatchConfig): void {
+  startPartnersMatch(config: PartnersMatchConfig, waitForSync = false): void {
     this.sound.unlock();
     this.mode = config.mode;
     this.speedDifficulty = config.speedDifficulty;
@@ -476,6 +544,7 @@ export class GameEngine {
     this.guestControls = [...config.guestControls];
     this.isHost = config.isHost;
     this.matchSeed = config.seed;
+    this.matchId = config.seed;
     this.guideRole = config.isHost
       ? config.hostGuideRole
       : config.hostGuideRole === 'controller'
@@ -494,15 +563,34 @@ export class GameEngine {
       this.partnerAlive = true;
       this.partnerX = this.isHost ? LANE_X[2] : LANE_X[0];
       this.partnerTargetX = this.partnerX;
+      this.partnerCycle.root.position.set(this.partnerX, 0, PLAYER_Z);
       this.lane = this.isHost ? 0 : 2;
       this.playerX = LANE_X[this.lane];
+      this.studentCycle.root.position.set(this.playerX, 0, PLAYER_Z);
     } else {
       this.partnerCycle.root.visible = false;
       this.lane = 1;
       this.playerX = 0;
+      this.studentCycle.root.position.set(0, 0, PLAYER_Z);
     }
 
     this.beginRoadRun();
+    this.world.syncToDistance(0, 0, 0);
+    this.spawner.syncToDistance(0, 0);
+    this.updateGuideVisibilityRules();
+    // Pre-compile WebGL shaders before the race clock starts so mobile phones don't hitch mid-launch
+    this.composer.render();
+    this.lastTime = performance.now();
+
+    if (waitForSync && this.net?.partnerConnected) {
+      this.waitPartnerReady = true;
+      this.waitPartnerTimer = this.isHost ? 2.6 : 5.0;
+      this.countdownTimer = 0;
+      this.countdownText = 'SYNCING...';
+      if (!this.isHost) {
+        this.net.send({ type: 'match_ready', matchId: this.matchId });
+      }
+    }
     this.emitHud();
   }
 
@@ -560,6 +648,7 @@ export class GameEngine {
       return;
     }
     if (this.phase !== 'playing') return;
+    if (this.waitPartnerReady || this.countdownTimer > 0) return;
     if (!this.selfAlive) return;
     this.sound.unlock();
 
@@ -631,6 +720,7 @@ export class GameEngine {
     this.playerY = 0;
     this.sharedTargetX = 0;
     this.sharedTargetY = 0;
+    this.sharedTargetDist = 0;
     this.vy = 0;
     this.isGrounded = true;
     this.coyoteTimer = 0;
@@ -654,6 +744,20 @@ export class GameEngine {
     this.selfAlive = true;
     this.partnerAlive = this.mode === 'play_together';
     this.partnerScore = 0;
+    this.partnerY = 0;
+    this.partnerTargetY = 0;
+    this.partnerSliding = false;
+    this.partnerDist = 0;
+    this.partnerTargetDist = 0;
+    this.partnerSpeed = this.computeTargetBaseSpeed(0);
+    this.stateSeq = 0;
+    this.lastPartnerSeq = -1;
+    this.lastSharedStateRxAt = 0;
+    this.waitPartnerReady = false;
+    this.waitPartnerTimer = 0;
+    this.countdownTimer = 0;
+    this.goFlashTimer = 0;
+    this.countdownText = '';
     this.turnCount = 0;
     this.oddOwner = null;
     this.guideHidden = false;
@@ -905,8 +1009,12 @@ export class GameEngine {
       this.showToast(`तुम आउट! अब ${this.partnerName} स्कोर आगे बढ़ा रहा है!`, 'warn', 2.4);
       this.net?.send({
         type: 'player_state',
-        x: this.playerX,
-        y: this.playerY,
+        matchId: this.matchId,
+        seq: ++this.stateSeq,
+        distance: Math.round(this.distance * 100) / 100,
+        speed: Math.round(this.currentSpeed * 100) / 100,
+        x: Math.round(this.playerX * 100) / 100,
+        y: Math.round(this.playerY * 100) / 100,
         lane: this.lane,
         sliding: false,
         alive: false,
@@ -1103,6 +1211,44 @@ export class GameEngine {
   private updateGameplay(dt: number): void {
     const isGuestShared = !this.isHost && (this.mode === 'guide' || this.mode === 'play_part');
 
+    // Synchronized start gate (wait for partner shader pre-warm, then 3-2-1-GO!)
+    if (this.waitPartnerReady || this.countdownTimer > 0) {
+      if (this.waitPartnerReady && this.isHost) {
+        this.waitPartnerTimer -= dt;
+        if (this.waitPartnerTimer <= 0) {
+          this.launchSyncedCountdown(true);
+        }
+      } else if (this.countdownTimer > 0) {
+        this.countdownTimer -= dt;
+        if (this.countdownTimer <= 0) {
+          this.countdownTimer = 0;
+          this.countdownText = 'GO!';
+          this.goFlashTimer = 0.55;
+          this.sound.playCycleBell();
+        } else {
+          this.countdownText = String(Math.min(3, Math.max(1, Math.ceil(this.countdownTimer / 0.6))));
+        }
+      }
+      this.world.syncToDistance(0, 0, dt);
+      this.spawner.syncToDistance(0, dt);
+      this.updateGuideVisibilityRules();
+      this.studentCycle.root.position.set(this.playerX, 0, PLAYER_Z);
+      if (this.mode === 'play_together') {
+        this.partnerCycle.root.visible = true;
+        this.partnerCycle.root.position.set(this.partnerX, 0, PLAYER_Z);
+      }
+      this.teacherBike.root.position.set(this.playerX * 0.5, 0, TEACHER_FAR_Z);
+      const camX = this.mode === 'guide' && this.guideRole === 'controller' ? 0 : this.playerX * 0.58;
+      this.camera.position.set(camX, 5.65, 11.4);
+      this.camera.lookAt(camX * 0.6, 1.45, -13);
+      return;
+    }
+
+    if (this.goFlashTimer > 0) {
+      this.goFlashTimer = Math.max(0, this.goFlashTimer - dt);
+      if (this.goFlashTimer <= 0) this.countdownText = '';
+    }
+
     if (!isGuestShared) {
       this.runTime += dt;
       const baseSpd = this.computeTargetBaseSpeed(this.runTime);
@@ -1146,14 +1292,40 @@ export class GameEngine {
       else this.tryConsumeBufferedAction();
     }
 
-    this.world.update(this.currentSpeed, dt);
-    this.spawner.update(this.currentSpeed, this.distance, dt);
+    // Advance Play Together partner extrapolation before updating relative Z
+    if (this.mode === 'play_together') {
+      if (this.partnerAlive) {
+        this.partnerTargetDist += this.partnerSpeed * dt;
+      }
+      const pDistErr = this.partnerTargetDist - this.partnerDist;
+      if (Math.abs(pDistErr) > 12) this.partnerDist = this.partnerTargetDist;
+      else this.partnerDist += pDistErr * Math.min(1, dt * 10);
+    }
 
+    // 1. Advance authoritative/interpolated world distance FIRST so scenery, obstacles, & physics share 1 exact coordinate
     let lateralVel = 0;
     if (!isGuestShared && this.selfAlive) {
       this.distance += this.currentSpeed * dt;
       this.score = Math.floor(this.distance * 1.4) + this.coins * 10 + this.bonusPoints;
+    } else if (!isGuestShared && this.mode === 'play_together' && !this.selfAlive && this.partnerAlive) {
+      // Spectating living partner: smoothly ride along their distance so camera follows them cleanly
+      const specErr = this.partnerDist - this.distance;
+      if (Math.abs(specErr) > 15) this.distance = this.partnerDist;
+      else this.distance += specErr * Math.min(1, dt * 10);
+    } else if (isGuestShared) {
+      this.sharedTargetDist += this.currentSpeed * dt;
+      this.distance += this.currentSpeed * dt;
+      const distErr = this.sharedTargetDist - this.distance;
+      if (Math.abs(distErr) > 6) this.distance = this.sharedTargetDist;
+      else this.distance += distErr * Math.min(1, dt * 10);
+    }
 
+    // 2. Lock road segments, obstacles, & collectibles strictly to `this.distance` (ZERO FPS drift!)
+    this.world.syncToDistance(this.distance, this.currentSpeed, dt);
+    this.spawner.syncToDistance(this.distance, dt);
+
+    // 3. Player physics / Guest smooth interpolation
+    if (!isGuestShared && this.selfAlive) {
       const targetX = LANE_X[this.lane];
       const prevX = this.playerX;
       this.playerX = THREE.MathUtils.lerp(this.playerX, targetX, Math.min(1, LANE_SWITCH_LERP * dt));
@@ -1204,11 +1376,14 @@ export class GameEngine {
       this.checkCollisions();
     } else if (isGuestShared) {
       const prevX = this.playerX;
-      this.playerX = THREE.MathUtils.lerp(this.playerX, this.sharedTargetX, Math.min(1, dt * 15));
-      this.playerY = THREE.MathUtils.lerp(this.playerY, this.sharedTargetY, Math.min(1, dt * 15));
+      this.playerX = THREE.MathUtils.lerp(this.playerX, this.sharedTargetX, Math.min(1, dt * 16));
+      this.playerY = THREE.MathUtils.lerp(this.playerY, this.sharedTargetY, Math.min(1, dt * 16));
       lateralVel = (this.playerX - prevX) / dt;
-      this.distance += this.currentSpeed * dt;
       this.isGrounded = this.playerY <= 0.12;
+      if (this.slideTimer > 0) {
+        this.slideTimer = Math.max(0, this.slideTimer - dt);
+      }
+      this.spawner.hideCollectiblesNear(this.playerX, this.playerY, PLAYER_Z);
     }
 
     // Running dust & partner bicycle interpolation
@@ -1230,20 +1405,23 @@ export class GameEngine {
     this.animateStudentCycle(this.currentSpeed, dt, lateralVel, this.slideTimer > 0, this.isGrounded);
 
     if (this.mode === 'play_together') {
-      this.partnerX = THREE.MathUtils.lerp(this.partnerX, this.partnerTargetX, Math.min(1, dt * 12));
-      this.partnerY = THREE.MathUtils.lerp(this.partnerY, this.partnerTargetY, Math.min(1, dt * 12));
-      this.partnerCycle.root.position.set(this.partnerX, this.partnerY, PLAYER_Z + 0.25);
-      this.partnerCycle.root.visible = this.partnerAlive;
-      this.partnerCycle.frontWheel.rotation.x -= dt * this.currentSpeed * 2.5;
-      this.partnerCycle.rearWheel.rotation.x -= dt * this.currentSpeed * 2.5;
+      this.partnerX = THREE.MathUtils.lerp(this.partnerX, this.partnerTargetX, Math.min(1, dt * 14));
+      this.partnerY = THREE.MathUtils.lerp(this.partnerY, this.partnerTargetY, Math.min(1, dt * 14));
+      const partnerRelZ = PLAYER_Z - (this.partnerDist - this.distance);
+      this.partnerCycle.root.position.set(this.partnerX, this.partnerY, partnerRelZ);
+      this.partnerCycle.root.visible = this.partnerAlive && partnerRelZ > -140 && partnerRelZ < 11.5;
+      this.partnerCycle.frontWheel.rotation.x -= dt * this.partnerSpeed * 2.5;
+      this.partnerCycle.rearWheel.rotation.x -= dt * this.partnerSpeed * 2.5;
       this.partnerCycle.leanGroup.scale.y = this.partnerSliding ? 0.56 : 1;
     }
 
+    const spectatingPartner = this.mode === 'play_together' && !this.selfAlive && this.partnerAlive;
+    const focusX = spectatingPartner ? this.partnerX : this.playerX;
+    const focusY = spectatingPartner ? this.partnerY : this.playerY;
     const desiredTeacherZ = THREE.MathUtils.lerp(TEACHER_FAR_Z, TEACHER_CLOSE_Z, this.teacherDanger);
     this.teacherZ = THREE.MathUtils.lerp(this.teacherZ, desiredTeacherZ, Math.min(1, dt * 4.5));
-    const focusX = this.mode === 'play_together' && !this.selfAlive && this.partnerAlive ? this.partnerX : this.playerX;
     const teacherX = THREE.MathUtils.lerp(this.teacherBike.root.position.x, focusX, Math.min(1, dt * 5.2));
-    this.teacherBike.root.position.set(teacherX, Math.min(this.playerY * 0.25, 0.4), this.teacherZ);
+    this.teacherBike.root.position.set(teacherX, Math.min(focusY * 0.25, 0.4), this.teacherZ);
     this.animateTeacherBike(this.currentSpeed, dt, this.teacherDanger);
 
     // Subtle Guide crystals rotation pulse
@@ -1260,7 +1438,7 @@ export class GameEngine {
     // Apply Guide Your Partner visibility rules
     this.updateGuideVisibilityRules();
 
-    // Broadcast sync (20Hz on direct WebRTC P2P, ~10.5Hz on zero-config WSS relay)
+    // Broadcast sync (20Hz on verified direct P2P, ~13.3Hz on zero-config WSS relay)
     if (this.net && this.net.partnerConnected) {
       this.netSyncAcc += dt;
       if (this.netSyncAcc >= this.net.getSyncIntervalSec()) {
@@ -1268,6 +1446,10 @@ export class GameEngine {
         if (this.mode === 'play_together') {
           this.net.send({
             type: 'player_state',
+            matchId: this.matchId,
+            seq: ++this.stateSeq,
+            distance: Math.round(this.distance * 100) / 100,
+            speed: Math.round(this.currentSpeed * 100) / 100,
             x: Math.round(this.playerX * 100) / 100,
             y: Math.round(this.playerY * 100) / 100,
             lane: this.lane,
@@ -1303,9 +1485,9 @@ export class GameEngine {
 
     const camTargetX = this.mode === 'guide' && this.guideRole === 'controller' ? 0 : focusX;
     const camX = THREE.MathUtils.lerp(this.camera.position.x, camTargetX * 0.58, dt * 7);
-    const camY = THREE.MathUtils.lerp(this.camera.position.y, 5.65 + this.playerY * 0.52, dt * 6.5);
+    const camY = THREE.MathUtils.lerp(this.camera.position.y, 5.65 + focusY * 0.52, dt * 6.5);
     this.camera.position.set(camX + shakeX, camY + shakeY, 11.4);
-    this.camera.lookAt(camTargetX * 0.36, 1.45 + this.playerY * 0.45, -13);
+    this.camera.lookAt(camTargetX * 0.36, 1.45 + focusY * 0.45, -13);
 
     const targetCamRoll = THREE.MathUtils.clamp(-lateralVel * 0.0042, -0.048, 0.048);
     this.cameraRoll = THREE.MathUtils.lerp(this.cameraRoll, targetCamRoll, dt * 8);
@@ -1321,6 +1503,8 @@ export class GameEngine {
     const r2 = (n: number): number => Math.round(n * 100) / 100;
     this.net?.send({
       type: 'shared_state',
+      matchId: this.matchId,
+      seq: ++this.stateSeq,
       runTime: r2(this.runTime),
       speed: r2(this.currentSpeed),
       distance: r2(this.distance),
@@ -1556,6 +1740,15 @@ export class GameEngine {
       isMyTurn: this.isMyOneTapTurn(),
       myAssignedControls: this.getMyAssignedControls(),
       currentMapId: this.activeTheme.id,
+      countdownText: this.phase === 'playing' ? this.countdownText : '',
+      syncLagging:
+        this.phase === 'playing' &&
+        !this.isHost &&
+        (this.mode === 'guide' || this.mode === 'play_part') &&
+        !this.waitPartnerReady &&
+        this.countdownTimer <= 0 &&
+        this.lastSharedStateRxAt > 0 &&
+        performance.now() - this.lastSharedStateRxAt > 1500,
     });
   }
 
